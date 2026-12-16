@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function isManager() { return signedIn() && profile().role == 'manager'; }
+    function isActiveUser() { return signedIn() && profile().active == true; }
+    function setupDone() { return exists(/databases/$(database)/documents/meta/setup); }
+
+    // علامة إن حساب المدير انعمل (تنقرأ قبل تسجيل الدخول)
+    match /meta/setup {
+      allow read: if true;
+      allow create: if signedIn() && !setupDone();
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isManager());
+      allow create: if signedIn() && (
+        (isManager() && request.resource.data.role == 'employee') ||
+        (!setupDone() && request.auth.uid == uid && request.resource.data.role == 'manager')
+      );
+      // المدير يعدّل أي شي (ما عدا الدور). الموظف يعدّل بروفايله بس بهالحقول.
+      allow update: if
+        (isManager() && request.resource.data.role == resource.data.role) ||
+        (signedIn() && request.auth.uid == uid &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['phone', 'address', 'birth', 'emergency', 'emergencyPhone', 'avatar']));
+      allow delete: if isManager() && resource.data.role == 'employee';
+    }
+
+    // موقع الشركة وإعداداتها
+    match /settings/{doc} {
+      allow read: if signedIn();
+      allow write: if isManager();
+    }
+
+    // سجلات الحضور والصور
+    match /checkins/{id} {
+      allow create: if isActiveUser()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.ts is number
+        && request.resource.data.ts > request.time.toMillis() - 300000
+        && request.resource.data.ts < request.time.toMillis() + 300000;
+      allow read: if signedIn() && (isManager() || resource.data.uid == request.auth.uid);
+      allow delete: if isManager();
+    }
+
+    // الإنذارات والاستدعاءات والتنبيهات من المدير
+    match /notices/{id} {
+      allow create: if isManager();
+      allow read: if signedIn() && (isManager() || resource.data.uid == request.auth.uid);
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']);
+      allow delete: if isManager();
+    }
+
+    // ================= نظام وجبات المستشفى (hm_) =================
+    function hmP() { return get(/databases/$(database)/documents/hm_users/$(request.auth.uid)).data; }
+    function hmMgr() { return signedIn() && hmP().role == 'manager' && hmP().active == true; }
+    function hmUser() { return signedIn() && hmP().active == true; }
+    function hmSetupDone() { return exists(/databases/$(database)/documents/hm_meta/setup); }
+    function nn(v) { return v is int && v >= 0 && v <= 99999; }
+
+    match /hm_meta/{doc} {
+      allow read: if doc == 'setup' || hmUser();
+      allow create: if signedIn() && !hmSetupDone() && (doc == 'setup' || doc == 'day');
+      allow write: if hmMgr();
+    }
+    match /hm_users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || hmMgr());
+      allow create: if signedIn() && (
+        hmMgr() ||
+        (!hmSetupDone() && request.auth.uid == uid && request.resource.data.role == 'manager'));
+      allow update: if hmMgr();
+      allow delete: if hmMgr() && request.auth.uid != uid;
+    }
+    match /hm_floors/{id} { allow read: if hmUser(); allow write: if hmMgr(); }
+    match /hm_rooms/{id} { allow read: if hmUser(); allow write: if hmMgr(); }
+    match /hm_roomKeys/{id} { allow read: if hmUser(); allow write: if hmMgr(); }
+    match /hm_floorDay/{id} { allow read: if hmUser(); allow write: if hmMgr(); }
+
+    match /hm_rm/{id} {
+      allow read: if hmUser();
+      allow create, delete: if hmMgr();
+      allow update: if hmMgr()
+        || (hmUser() && hmP().role == 'kitchen' && hmP().canPrepare == true
+            && resource.data.excluded != true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['prepT', 'prepN', 'by', 'byName', 'ts'])
+            && nn(request.resource.data.prepT) && nn(request.resource.data.prepN)
+            && request.resource.data.prepT <= resource.data.reqT && request.resource.data.prepN <= resource.data.reqN)
+        || (hmUser() && hmP().role == 'distributor'
+            && resource.data.excluded != true
+            && (!('floors' in hmP()) || hmP().floors.size() == 0 || resource.data.floorId in hmP().floors)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['delT', 'delN', 'retT', 'status', 'note', 'by', 'byName', 'ts'])
+            && nn(request.resource.data.delT) && nn(request.resource.data.delN) && nn(request.resource.data.retT)
+            && request.resource.data.delT <= resource.data.reqT && request.resource.data.delN <= resource.data.reqN
+            && request.resource.data.retT <= request.resource.data.delT);
+    }
+    match /hm_log/{id} {
+      allow read: if hmUser();
+      allow create: if hmUser() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.ts > request.time.toMillis() - 300000
+        && request.resource.data.ts < request.time.toMillis() + 300000;
+      allow delete: if hmMgr();
+    }
+  }
+}
